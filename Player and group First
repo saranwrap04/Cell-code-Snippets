@@ -1,240 +1,244 @@
--- My Group First + Tanks / Me First (Cell, WotLK 3.3.5a)
+-- Cell Order: Tanks / Me First + My Group First (Cell WotLK 3.3.5a)
 -- In each group: tanks first, then you, then everyone else.
--- The rest follow the role order of your Cell layout.
--- People keep their place: someone who joins goes after the others of the same role.
--- In a raid, your raid group is shown first.
+-- The rest follow the role order of your Cell layout when "Sort by role" is on,
+-- otherwise they stay in the order they joined.
+-- In a raid (groups not combined), your raid group is shown first.
+--
+-- This snippet takes over the order of Cell's party and raid group frames,
+-- so Cell's own role sort no longer rebuilds them on every roster update.
+-- The frames are only touched when the order really changes.
+--
+-- Needs Autorun, then /reload.  Commands: /rgfirst   /rgfirst reset
 
 -------------------------------------------------------
 -- OPTIONS
 -------------------------------------------------------
 
-local MY_GROUP_FIRST = true   -- raid: put your raid group first
-local TANKS_FIRST = true      -- tanks at the top of each group
-local ME_AFTER_TANKS = true   -- you right after the tanks (first if you tank)
+local MY_GROUP_FIRST   = true   -- raid: put your raid group first
+local TANKS_FIRST      = true   -- tanks at the top of each group
+local ME_AFTER_TANKS   = true   -- you right after the tanks (first if you tank)
+local SKIP_SAME_LAYOUT = true   -- no rebuild when Cell "switches" to the layout already shown (zoning, raid size check)
+local ROLE_DELAY       = 2      -- seconds to collect role updates before anyone moves
 
 -------------------------------------------------------
--- LOCALS
+-- START
 -------------------------------------------------------
 
-local F = Cell.funcs
-local tinsert, wipe, concat = table.insert, table.wipe, table.concat
+local TAG = "|cff55ff55Cell order:|r "
+local F = Cell and Cell.funcs
+
+if not F or not F.SetHeaderRoleSort or not F.UpdateLayout or not F.UnitGroupRolesAssigned then
+    print(TAG .. "this Cell version is not supported.")
+    return
+end
+if CELL_ORDER_ACTIVE then
+    print(TAG .. "already running.")
+    return
+end
+if Cell.vars.currentLayoutTable then
+    -- Cell has already set up its frames: the snippet has to load before that
+    print(TAG .. "turn on Autorun for this snippet, then /reload.")
+    return
+end
+CELL_ORDER_ACTIVE = true
+
+local tconcat, tsort, wipe = table.concat, table.sort, wipe
 
 local function InRaid() return GetNumRaidMembers() > 0 end
-local function InGroup() return InRaid() or GetNumPartyMembers() > 0 end
-
-local function After(seconds, func)
-    local t = CreateFrame("Frame")
-    local left = seconds
-    t:SetScript("OnUpdate", function(self, elapsed)
-        left = left - elapsed
-        if left <= 0 then
-            self:SetScript("OnUpdate", nil)
-            func()
-        end
-    end)
-end
 
 -------------------------------------------------------
--- ROSTER: name -> unit, role, first-seen order
+-- ROSTER
 -------------------------------------------------------
 
-local nameToUnit, isTank, roleOf = {}, {}, {}
-local seen, seenCount = {}, 0
-local myName = UnitName("player")
+local seen, seenCount = {}, 0   -- name -> join number (keeps people in place)
+local knownRole = {}            -- name -> last role that was not NONE
+local roster = {}               -- current group, sorted
+local rosterIsRaid = false
+local unknownAll, unknownGroup = false, {}
+local rosterDirty, scanTime = true, nil
 
-local function BaseName(name)
-    return name and name:match("^[^-]+") or name
-end
+local useRoles, rolePriority, lastPriority = false, {}, 1
 
-local function UpdateRoster()
-    wipe(nameToUnit)
-    wipe(isTank)
-    wipe(roleOf)
-    myName = UnitName("player")
-    local present = {}
-
-    local function add(unit, name, assignment)
-        if not name or name == UNKNOWNOBJECT then return end
-        nameToUnit[name] = unit
-        present[name] = true
-        local role = F.UnitGroupRolesAssigned(unit)
-        isTank[name] = role == "TANK" or assignment == "MAINTANK"
-        roleOf[name] = role
-        if not seen[name] then
-            seenCount = seenCount + 1
-            seen[name] = seenCount
-        end
-    end
-
-    if InRaid() then
-        for i = 1, GetNumRaidMembers() do
-            local name, _, _, _, _, _, _, _, _, assignment = GetRaidRosterInfo(i)
-            add("raid" .. i, name, assignment)
-        end
-    else
-        add("player", UnitName("player"))
-        for i = 1, GetNumPartyMembers() do
-            add("party" .. i, UnitName("party" .. i))
-        end
-    end
-
-    -- forget people who left, so they go to the end if they come back
-    for name in pairs(seen) do
-        if not present[name] then seen[name] = nil end
-    end
-end
-
-local function RolePriority(role)
+local function ReadRoleOrder()
+    wipe(rolePriority)
+    useRoles = false
     local layout = Cell.vars.currentLayoutTable
     local main = layout and layout["main"]
-    if not main or not main["sortByRole"] or type(main["roleOrder"]) ~= "table" then return 0 end
-    for i, r in ipairs(main["roleOrder"]) do
-        if r == role then return i end
+    if main and main["sortByRole"] and type(main["roleOrder"]) == "table" then
+        useRoles = true
+        for i, role in ipairs(main["roleOrder"]) do rolePriority[role] = i end
+        lastPriority = #main["roleOrder"] + 1
     end
-    return #main["roleOrder"] + 1
 end
 
-local function Block(name)
-    if TANKS_FIRST and isTank[name] then return 1 end
-    if ME_AFTER_TANKS and BaseName(name) == myName then return 2 end
-    return 3
+local function AddMember(unit, name, subgroup, assignment)
+    if not name or name == UNKNOWNOBJECT or not UnitExists(unit) or not subgroup then
+        if subgroup and rosterIsRaid then
+            unknownGroup[subgroup] = true
+        else
+            unknownAll = true
+        end
+        return
+    end
+
+    -- roles only stick: a short "no role" from the talent scan never moves anyone
+    local role = F.UnitGroupRolesAssigned(unit)
+    if role and role ~= "NONE" then
+        knownRole[name] = role
+    else
+        role = knownRole[name] or "NONE"
+    end
+
+    if not seen[name] then
+        seenCount = seenCount + 1
+        seen[name] = seenCount
+    end
+
+    local me = UnitIsUnit(unit, "player") and true or false
+    local block = 3
+    if TANKS_FIRST and (role == "TANK" or assignment == "MAINTANK") then
+        block = 1
+    elseif ME_AFTER_TANKS and me then
+        block = 2
+    end
+
+    roster[#roster + 1] = {
+        unit = unit, name = name, subgroup = subgroup, me = me, block = block,
+        rolePos = useRoles and (rolePriority[role] or lastPriority) or 0,
+    }
 end
 
 local function Before(a, b)
-    local ba, bb = Block(a), Block(b)
-    if ba ~= bb then return ba < bb end
-    -- you first among tanks when you tank
-    local ma, mb = BaseName(a) == myName, BaseName(b) == myName
-    if ma ~= mb then return ma end
-    -- the rest: in the role order of your Cell layout (when sort by role is on)
-    if ba == 3 then
-        local ra, rb = RolePriority(roleOf[a]), RolePriority(roleOf[b])
-        if ra ~= rb then return ra < rb end
-    end
-    local sa, sb = seen[a] or 1e9, seen[b] or 1e9
+    if a.block ~= b.block then return a.block < b.block end
+    if ME_AFTER_TANKS and a.me ~= b.me then return a.me end   -- you first among tanks when you tank
+    if a.block == 3 and a.rolePos ~= b.rolePos then return a.rolePos < b.rolePos end
+    local sa, sb = seen[a.name], seen[b.name]
     if sa ~= sb then return sa < sb end
-    return a < b
+    return a.name < b.name
 end
 
--------------------------------------------------------
--- 1) THE ORDER CELL GIVES THE HEADER (nameList)
--------------------------------------------------------
+local function ScanRoster()
+    wipe(roster)
+    wipe(unknownGroup)
+    unknownAll = false
+    rosterIsRaid = InRaid()
+    ReadRoleOrder()
 
-local busy = false
-
-local function ReorderNameList(list)
-    UpdateRoster()
-    local names = {}
-    for name in list:gmatch("[^,]+") do tinsert(names, name) end
-    table.sort(names, Before)
-    return concat(names, ",")
-end
-
-local function HookNameList(header)
-    if not header or header.__pfNameListHook then return end
-    header.__pfNameListHook = true
-    hooksecurefunc(header, "SetAttribute", function(self, key, value)
-        if busy or key ~= "nameList" or type(value) ~= "string" or InCombatLockdown() then return end
-        local new = ReorderNameList(value)
-        if new ~= value then
-            busy = true
-            self:SetAttribute("nameList", new)
-            busy = false
+    if rosterIsRaid then
+        for i = 1, GetNumRaidMembers() do
+            local name, _, subgroup, _, _, _, _, _, _, assignment = GetRaidRosterInfo(i)
+            AddMember("raid" .. i, name, subgroup, assignment)
         end
-    end)
-end
-
--------------------------------------------------------
--- 2) THE BUTTONS ON SCREEN
--- If the header does not show the buttons in the wanted
--- order, chain them in that order using the header's own
--- anchors (same spacing), and keep them there.
--------------------------------------------------------
-
-local headers = {}      -- header -> true (5-button headers we manage)
-local templates = {}    -- header -> anchors captured from the header
-local applied = {}      -- header -> { button = relativeFrame }
-
-local function CaptureTemplate(header)
-    local b1, b2 = header[1], header[2]
-    if not b1 or not b2 or not b1:IsShown() or not b2:IsShown() then return end
-    if b1:GetNumPoints() ~= 1 or b2:GetNumPoints() ~= 1 then return end
-    local p1, r1, rp1, x1, y1 = b1:GetPoint(1)
-    local p2, r2, rp2, x2, y2 = b2:GetPoint(1)
-    if r1 ~= header or r2 ~= b1 then return end
-    templates[header] = { p1, rp1, x1, y1, p2, rp2, x2, y2 }
-end
-
-local function WantedOrder(header)
-    local list = {}
-    for i = 1, 5 do
-        local b = header[i]
-        if b and b:IsShown() then
-            local unit = b:GetAttribute("unit")
-            local name = unit and UnitExists(unit) and UnitName(unit)
-            if name then tinsert(list, { button = b, name = name }) end
+    else
+        AddMember("player", UnitName("player"), 1)
+        for i = 1, GetNumPartyMembers() do
+            AddMember("party" .. i, UnitName("party" .. i), 1)
         end
     end
-    table.sort(list, function(a, b) return Before(a.name, b.name) end)
-    return list
-end
+    tsort(roster, Before)
 
-local function StillApplied(header, order)
-    local a = applied[header]
-    if not a then return false end
-    for i, e in ipairs(order) do
-        local want = i == 1 and header or order[i - 1].button
-        local _, rel = e.button:GetPoint(1)
-        if a[e.button] ~= want or rel ~= want then return false end
-    end
-    return true
-end
-
-local function ApplyHeader(header, fresh)
-    if InCombatLockdown() or not header:IsVisible() then return end
-    if fresh then
-        applied[header] = nil
-        CaptureTemplate(header)
-    end
-    local t = templates[header]
-    if not t then return end
-
-    local order = WantedOrder(header)
-    if #order < 2 then return end
-
-    -- already in the wanted order as the header placed them?
-    local inPlace = true
-    for i, e in ipairs(order) do
-        if e.button ~= header[i] then inPlace = false break end
-    end
-    if inPlace and not applied[header] then return end
-    if StillApplied(header, order) then return end
-
-    local a = {}
-    for i, e in ipairs(order) do
-        local b = e.button
-        b:ClearAllPoints()
-        if i == 1 then
-            b:SetPoint(t[1], header, t[2], t[3], t[4])
-            a[b] = header
-        else
-            local prev = order[i - 1].button
-            b:SetPoint(t[5], prev, t[6], t[7], t[8])
-            a[b] = prev
+    -- forget people who left (only when every name could be read),
+    -- so they go to the end if they come back
+    if not unknownAll and not next(unknownGroup) then
+        local present = {}
+        for _, m in ipairs(roster) do present[m.name] = true end
+        for name in pairs(seen) do
+            if not present[name] then
+                seen[name] = nil
+                knownRole[name] = nil
+            end
         end
     end
-    applied[header] = a
-end
 
-local function ApplyAll()
-    if InCombatLockdown() then return end
-    UpdateRoster()
-    for header in pairs(headers) do ApplyHeader(header) end
+    rosterDirty = false
+    scanTime = GetTime()
 end
 
 -------------------------------------------------------
--- 3) RAID: YOUR GROUP FIRST (same placement code as Cell)
+-- GROUP HEADERS (party, raid groups 1-8, combined)
 -------------------------------------------------------
+
+local managed = {}   -- header -> { raid = bool, filter = string, groups = {} }
+local lastKey = {}   -- header -> units + names last applied
+local needRetry, retries = false, 0
+
+local function SetIfChanged(header, key, value)
+    if header:GetAttribute(key) ~= value then
+        header:SetAttribute(key, value)
+        return true
+    end
+    return false
+end
+
+-- header not used by the current group type: plain group filter,
+-- so a new group never starts with an old name list
+local function PlainHeader(header, s)
+    SetIfChanged(header, "groupFilter", s.filter)
+    SetIfChanged(header, "nameList", nil)
+    lastKey[header] = nil
+end
+
+local function ApplyHeader(header, s)
+    if s.raid ~= rosterIsRaid then
+        PlainHeader(header, s)
+        return
+    end
+
+    -- a name is not readable yet: keep this header as it is and try again soon
+    if unknownAll then needRetry = true return end
+    if s.raid then
+        for group in pairs(s.groups) do
+            if unknownGroup[group] then needRetry = true return end
+        end
+    end
+
+    local showPlayer = s.raid or header:GetAttribute("showPlayer")
+    local names, units = {}, {}
+    for _, m in ipairs(roster) do
+        if (s.raid and s.groups[m.subgroup]) or (not s.raid and (showPlayer or not m.me)) then
+            names[#names + 1] = m.name
+            units[#units + 1] = m.unit
+        end
+    end
+
+    local nameList = tconcat(names, ",")
+    local key = tconcat(units, ",") .. "|" .. nameList
+
+    -- name list first, so the header never falls back to "all groups" in between
+    local changed = SetIfChanged(header, "nameList", nameList)
+    changed = SetIfChanged(header, "groupFilter", nil) or changed
+    changed = SetIfChanged(header, "groupBy", nil) or changed
+    changed = SetIfChanged(header, "groupingOrder", "") or changed
+    changed = SetIfChanged(header, "sortMethod", "INDEX") or changed
+
+    if not changed and lastKey[header] ~= key then
+        -- same people, new unit ids (someone joined or left): let the header reassign them
+        header:SetAttribute("maxColumns", header:GetAttribute("maxColumns"))
+    end
+    lastKey[header] = key
+end
+
+local Queue -- defined below
+
+local function Refresh()
+    if rosterDirty or scanTime ~= GetTime() then ScanRoster() end
+    needRetry = false
+    for header, s in pairs(managed) do ApplyHeader(header, s) end
+    if needRetry then
+        if retries < 10 then
+            retries = retries + 1
+            Queue(1)
+        end
+    else
+        retries = 0
+    end
+end
+
+-------------------------------------------------------
+-- RAID: YOUR GROUP FIRST (same placement as Cell)
+-------------------------------------------------------
+
+local lastGroupsKey
 
 local function MyRaidGroup()
     for i = 1, GetNumRaidMembers() do
@@ -245,23 +249,29 @@ local function MyRaidGroup()
     end
 end
 
-local function RepositionRaidGroups()
-    if not MY_GROUP_FIRST or not InRaid() or InCombatLockdown() then return end
+local function RepositionRaidGroups(force)
     local layout = Cell.vars.currentLayoutTable
-    if not layout or not layout["main"] or layout["main"]["combineGroups"] then return end
+    local main = layout and layout["main"]
+    if not MY_GROUP_FIRST or not InRaid() or not main or main["combineGroups"] or Cell.vars.isHidden then
+        lastGroupsKey = nil
+        return
+    end
 
     local myGroup = MyRaidGroup()
     local shown = {}
-    if myGroup and layout["groupFilter"][myGroup] then tinsert(shown, myGroup) end
+    if myGroup and layout["groupFilter"][myGroup] then shown[1] = myGroup end
     for group = 1, 8 do
-        if layout["groupFilter"][group] and group ~= myGroup then tinsert(shown, group) end
+        if layout["groupFilter"][group] and group ~= myGroup then shown[#shown + 1] = group end
     end
     if #shown == 0 then return end
 
-    local point, _, groupAnchorPoint, _, groupSpacing, _, _, verticalSpacing, horizontalSpacing =
-        F.GetRaidFramePoints(layout["main"])
-    local perLine = layout["main"]["maxColumns"]
-    local vertical = layout["main"]["orientation"] == "vertical"
+    local key = tconcat(shown, ",")
+    if not force and key == lastGroupsKey then return end
+    lastGroupsKey = key
+
+    local point, _, groupAnchorPoint, _, groupSpacing, _, _, verticalSpacing, horizontalSpacing = F.GetRaidFramePoints(main)
+    local perLine = main["maxColumns"]
+    local vertical = main["orientation"] == "vertical"
 
     for i, group in ipairs(shown) do
         local header = _G["CellRaidFrameHeader" .. group]
@@ -291,77 +301,162 @@ local function RepositionRaidGroups()
 end
 
 -------------------------------------------------------
--- HOOKS AND EVENTS
+-- UPDATES (one timer, nothing runs in combat)
 -------------------------------------------------------
 
-local function Setup()
-    local list = { _G["CellPartyFrameHeader"] }
-    for i = 1, 8 do tinsert(list, _G["CellRaidFrameHeader" .. i]) end
-    for _, header in ipairs(list) do
-        headers[header] = true
-        HookNameList(header)
-    end
-    HookNameList(_G["CellRaidFrameHeader0"]) -- combined groups: order only
+local pending, forceGroups = false, false
 
-    if SecureGroupHeader_Update and not CellPlayerFirst_Hooked then
-        CellPlayerFirst_Hooked = true
-        hooksecurefunc("SecureGroupHeader_Update", function(header)
-            if headers[header] and not InCombatLockdown() then
-                UpdateRoster()
-                ApplyHeader(header, true)
-            end
-        end)
-    end
-end
-
-local pending = false
 local function Update()
     if InCombatLockdown() then pending = true return end
     pending = false
-    RepositionRaidGroups()
-    ApplyAll()
+    Refresh()
+    RepositionRaidGroups(forceGroups)
+    forceGroups = false
 end
 
-local function Queue(delay)
-    After(delay or 0.2, Update)
-end
+local timer = CreateFrame("Frame")
+timer:Hide()
+local waitLeft = 0
+timer:SetScript("OnUpdate", function(self, elapsed)
+    waitLeft = waitLeft - elapsed
+    if waitLeft > 0 then return end
+    self:Hide()
+    Update()
+end)
 
-Setup()
-
-local ev = CreateFrame("Frame")
-ev:RegisterEvent("PARTY_MEMBERS_CHANGED")
-ev:RegisterEvent("RAID_ROSTER_UPDATE")
-ev:RegisterEvent("PLAYER_ENTERING_WORLD")
-ev:RegisterEvent("PLAYER_REGEN_ENABLED")
-ev:SetScript("OnEvent", function(self, event)
-    if event == "PLAYER_REGEN_ENABLED" then
-        if pending then Queue(0.1) end
-        ApplyAll()
-        return
+Queue = function(delay)
+    if timer:IsShown() then
+        if delay < waitLeft then waitLeft = delay end
+    else
+        waitLeft = delay
+        timer:Show()
     end
-    Queue(0.3)
-end)
+end
 
-Cell.RegisterCallback("UpdateLayout", "CellPlayerFirst_UpdateLayout", function() Queue(0.1) end)
-Cell.RegisterCallback("GroupRoleChanged", "CellPlayerFirst_RoleChanged", function() Queue(0.3) end)
+-------------------------------------------------------
+-- TAKE OVER CELL'S ROLE SORT FOR THE GROUP HEADERS
+-- (Cell keeps doing it for anything else)
+-------------------------------------------------------
 
--- safety net: puts buttons back if anything moved them
-local tick = 0
-ev:SetScript("OnUpdate", function(self, elapsed)
-    tick = tick + elapsed
-    if tick < 1 then return end
-    tick = 0
-    if InGroup() and not InCombatLockdown() then ApplyAll() end
-end)
+local CellSetHeaderRoleSort = F.SetHeaderRoleSort
+F.SetHeaderRoleSort = function(header, roleOrder, groupFilter)
+    local name = header and header.GetName and header:GetName()
+    if name ~= "CellPartyFrameHeader" and not (name and name:match("^CellRaidFrameHeader%d$")) then
+        return CellSetHeaderRoleSort(header, roleOrder, groupFilter)
+    end
 
-SLASH_CELLPLAYERFIRST1 = "/rgfirst"
-SlashCmdList.CELLPLAYERFIRST = function()
+    local s = managed[header] or {}
+    s.raid = groupFilter ~= nil
+    s.filter = groupFilter
+    s.groups = {}
+    if groupFilter then
+        for group in string.gmatch(groupFilter, "%d+") do s.groups[tonumber(group)] = true end
+    end
+    managed[header] = s
+    lastKey[header] = nil
+    rosterDirty = true
+
     if InCombatLockdown() then
         pending = true
-        print("|cff55ff55Cell order:|r after combat.")
+    else
+        Refresh()
+    end
+end
+
+-------------------------------------------------------
+-- SKIP REBUILDS THAT CHANGE NOTHING
+-- Cell rebuilds every frame on each loading screen and again 0.5 s
+-- after entering a raid (10/25 check), even when the layout stays the same.
+-------------------------------------------------------
+
+local CellUpdateLayout = F.UpdateLayout
+local lastGroupType, lastBattleground
+
+F.UpdateLayout = function(layoutGroupType, ...)
+    if InCombatLockdown() then
+        return CellUpdateLayout(layoutGroupType, ...) -- Cell waits for the end of combat by itself
+    end
+
+    if SKIP_SAME_LAYOUT and Cell.vars.currentLayoutTable and not Cell.vars.isHidden
+        and Cell.vars.groupType == lastGroupType and Cell.vars.inBattleground == lastBattleground then
+        local profiles = CellCharacterDB and CellCharacterDB["layoutAutoSwitch"]
+        local auto = profiles and profiles[Cell.vars.activeTalentGroup]
+        local layout = auto and auto[layoutGroupType]
+        if layout and layout ~= "hide" and layout == Cell.vars.currentLayout
+            and CellDB["layouts"][layout] == Cell.vars.currentLayoutTable then
+            Cell.vars.layoutAutoSwitch = auto
+            Cell.vars.layoutGroupType = layoutGroupType
+            return
+        end
+    end
+
+    CellUpdateLayout(layoutGroupType, ...)
+    lastGroupType, lastBattleground = Cell.vars.groupType, Cell.vars.inBattleground
+    forceGroups = true
+    Update()
+end
+
+-------------------------------------------------------
+-- EVENTS
+-------------------------------------------------------
+
+local ev = CreateFrame("Frame")
+ev:RegisterEvent("PLAYER_LOGIN")
+ev:RegisterEvent("PLAYER_ENTERING_WORLD")
+ev:RegisterEvent("RAID_ROSTER_UPDATE")
+ev:RegisterEvent("PARTY_MEMBERS_CHANGED")
+ev:RegisterEvent("UNIT_NAME_UPDATE")
+ev:RegisterEvent("PLAYER_REGEN_ENABLED")
+ev:SetScript("OnEvent", function(self, event, unit)
+    if event == "PLAYER_LOGIN" then
+        local h = _G["CellRaidFrameHeader1"]
+        if CellPlayerFirst_Hooked or (h and h.__pfNameListHook) then
+            print(TAG .. "the old \"My Group First\" snippet is still on. Turn off its Autorun and /reload.")
+        end
+        return
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        if pending then Queue(0) end
+        return
+    elseif event == "UNIT_NAME_UPDATE" then
+        if not unit or not (unit == "player" or unit:match("^party%d$") or unit:match("^raid%d+$")) then return end
+    end
+    rosterDirty = true
+    Queue(0.1)
+end)
+
+Cell.RegisterCallback("GroupRoleChanged", "CellOrder_GroupRoleChanged", function()
+    rosterDirty = true
+    Queue(ROLE_DELAY)
+end)
+
+-- layout edits from the options: put your group back in front
+Cell.RegisterCallback("UpdateLayout", "CellOrder_UpdateLayout", function()
+    rosterDirty = true
+    forceGroups = true
+    Queue(0)
+end)
+
+-------------------------------------------------------
+-- /rgfirst          refresh now
+-- /rgfirst reset    start the join order again from the raid order
+-------------------------------------------------------
+
+SLASH_CELLPLAYERFIRST1 = "/rgfirst"
+SlashCmdList.CELLPLAYERFIRST = function(msg)
+    msg = (msg or ""):lower():match("^%s*(.-)%s*$")
+    if msg == "reset" then
+        wipe(seen)
+        seenCount = 0
+    end
+    rosterDirty = true
+    forceGroups = true
+    if InCombatLockdown() then
+        pending = true
+        print(TAG .. "after combat.")
         return
     end
     Update()
-    local g = InRaid() and MyRaidGroup()
-    print("|cff55ff55Cell order:|r tanks, you, then the rest" .. (g and (" - group " .. g .. " first") or "") .. ".")
+    local group = InRaid() and MY_GROUP_FIRST and MyRaidGroup()
+    print(TAG .. "tanks, you, then the rest" .. (group and (" - group " .. group .. " first") or "") ..
+        (msg == "reset" and " (join order reset)." or "."))
 end
