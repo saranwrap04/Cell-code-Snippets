@@ -1,60 +1,197 @@
 -------------------------------------------------
--- 2025-03-07 15:11:04 GMT+8
--- show tips for click-casting bindings
+-- Click-casting tips + unit info (Cell WotLK 3.3.5a)
+-- Hover a Cell frame to see:
+--   who it is: name, level, spec, class, role, raid group (zone if not yours)
+--   health, mana, threat, incoming heals
+--   your buffs / HoTs on them and their debuffs, with time left
+--   your click-castings, with cooldown, range and mana colors
+-- Refreshes while you hover. Replaces the old Click-Casting Tips snippet
+-- and, on Cell frames, the game's unit tooltip.
 -------------------------------------------------
-local showOnlyCurrentModifiers = true
-local point = "TOPRIGHT"
+
+-- WHERE IT SHOWS
+local REPLACE_GAME_TOOLTIP = true -- on Cell frames: hide the game tooltip and show this one in its place
+local point = "TOPRIGHT"          -- used only when REPLACE_GAME_TOOLTIP = false
 local relativePoint = "TOPLEFT"
 local relativeTo = CellMainFrame
 local offsetX = -5
 local offsetY = 0
+local HIDE_IN_COMBAT = false
+
+-- UNIT INFO (top part)
+local SHOW_UNIT = true            -- name, level, spec, class, role
+local SHOW_GROUP = true           -- raid group
+local SHOW_ZONE = true            -- their zone, only when it is not yours
+local SHOW_HEALTH = true          -- health, or Dead / Offline
+local SHOW_POWER = true           -- mana, rage, energy, runic power
+local SHOW_INCOMING = true        -- incoming heals (same numbers as Cell's bar)
+local SHOW_THREAT = true          -- High threat / Aggro
+local SHOW_MY_BUFFS = true        -- your buffs and HoTs on them
+local SHOW_DEBUFFS = true         -- their debuffs, colored by type (* = you can dispel it)
+local MAX_AURAS = 6               -- per list
+local SHORT_NUMBERS = true        -- 21.3k instead of 21340
+
+-- CLICK-CASTINGS (bottom part)
+local SHOW_SPELLS = true
+local showOnlyCurrentModifiers = true -- only what a click casts with the keys you hold right now
+local SHOW_COOLDOWN = true
+local IGNORE_GCD = true
+local COLOR_SPELLS = true         -- red: out of range, blue: not enough mana, grey: on cooldown
+local SHOW_COST = false
+local SHOW_CAST_TIME = false
+local SHOW_OTHER_ACTIONS = true   -- Target, Focus, Assist, Menu bindings
+
+local REFRESH = 0.2               -- seconds between updates while hovering
 
 -------------------------------------------------
 -- function codes
 -------------------------------------------------
 local L = Cell.L
 local F = Cell.funcs
+local I = Cell.iFuncs
 local P = Cell.pixelPerfectFuncs
 
-local tooltip = CreateFrame("GameTooltip", "CellClickCastingTips", CellMainFrame, "CellTooltipTemplate")
-tooltip:SetBackdrop({bgFile = Cell.vars.whiteTexture, edgeFile = Cell.vars.whiteTexture, edgeSize = P.Scale(1)})
+if CELL_CLICK_TIPS_PLUS then
+    print("|cff55ff55Click-casting tips:|r already running.")
+    return
+end
+CELL_CLICK_TIPS_PLUS = true
+
+local format, floor, ceil, tinsert, tsort = string.format, math.floor, math.ceil, table.insert, table.sort
+local LGT = LibStub and LibStub("LibGroupTalents-1.0", true)
+local HealComm = LibStub and LibStub("LibHealComm-4.0", true)
+
+local tooltip = CreateFrame("GameTooltip", "CellClickCastingTipsPlus", CellMainFrame, "CellTooltipTemplate")
+tooltip:SetBackdrop({bgFile = Cell.vars.whiteTexture})
 tooltip:SetBackdropColor(0.1, 0.1, 0.1, 0.9)
-tooltip:SetBackdropBorderColor(Cell.GetAccentColorRGB())
+
+-- The border is drawn by its own frame, kept on whole screen pixels.
+-- A 1-pixel line that falls between two screen pixels looks faint or vanishes,
+-- and this box grows from the game tooltip's spot with a height that is
+-- rarely a whole number of pixels.
+local border = CreateFrame("Frame", nil, tooltip)
+border:SetFrameLevel(tooltip:GetFrameLevel() + 5)
+local edges = {}
+do
+    local r, g, b = Cell.GetAccentColorRGB()
+    for i = 1, 4 do
+        local t = border:CreateTexture(nil, "OVERLAY")
+        t:SetTexture(r, g, b, 1)
+        edges[i] = t
+    end
+end
+
+local function UpdateBorder()
+    local size = CELL_BORDER_SIZE or 1
+    if size <= 0 then border:Hide() return end
+    border:Show()
+
+    local left, right, top, bottom = tooltip:GetLeft(), tooltip:GetRight(), tooltip:GetTop(), tooltip:GetBottom()
+    local _, height = P.GetResolution()
+    height = tonumber(height)
+    local scale = tooltip:GetEffectiveScale()
+
+    local px
+    border:ClearAllPoints()
+    if left and height and height > 0 and scale and scale > 0 then
+        px = 768 / height / scale -- one screen pixel, in this frame's units
+        -- round outward to whole pixels so the background stays inside the line
+        left = floor(left / px) * px
+        bottom = floor(bottom / px) * px
+        right = ceil(right / px) * px
+        top = ceil(top / px) * px
+        border:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", left, bottom)
+        border:SetPoint("TOPRIGHT", UIParent, "BOTTOMLEFT", right, top)
+    else
+        -- screen size unknown (some windowed setups): plain border
+        px = P.Scale(1)
+        border:SetAllPoints(tooltip)
+    end
+
+    local w = size * px
+    local topEdge, bottomEdge, leftEdge, rightEdge = edges[1], edges[2], edges[3], edges[4]
+    topEdge:ClearAllPoints()
+    topEdge:SetPoint("TOPLEFT", border, "TOPLEFT")
+    topEdge:SetPoint("TOPRIGHT", border, "TOPRIGHT")
+    topEdge:SetHeight(w)
+    bottomEdge:ClearAllPoints()
+    bottomEdge:SetPoint("BOTTOMLEFT", border, "BOTTOMLEFT")
+    bottomEdge:SetPoint("BOTTOMRIGHT", border, "BOTTOMRIGHT")
+    bottomEdge:SetHeight(w)
+    leftEdge:ClearAllPoints()
+    leftEdge:SetPoint("TOPLEFT", border, "TOPLEFT")
+    leftEdge:SetPoint("BOTTOMLEFT", border, "BOTTOMLEFT")
+    leftEdge:SetWidth(w)
+    rightEdge:ClearAllPoints()
+    rightEdge:SetPoint("TOPRIGHT", border, "TOPRIGHT")
+    rightEdge:SetPoint("BOTTOMRIGHT", border, "BOTTOMRIGHT")
+    rightEdge:SetWidth(w)
+end
+-- the game resizes the box on its own when lines change: follow it
+tooltip:HookScript("OnSizeChanged", UpdateBorder)
 tooltip:SetOwner(CellParent, "ANCHOR_NONE")
 
+-- Old Click-Casting Tips snippets (Cell's own and edited copies) each make a box
+-- named "CellClickCastingTips". Keep every one of them hidden while this one runs.
+local silenced = {}
+local function Silence(f)
+    if type(f) ~= "table" or f == tooltip or silenced[f] or not f.Show or not f.Hide then return false end
+    silenced[f] = true
+    hooksecurefunc(f, "Show", function(self) self:Hide() end)
+    f:Hide()
+    return true
+end
+
+local function HideOldTips(fullScan)
+    local found = Silence(_G.CellClickCastingTips) and 1 or 0
+    if fullScan and EnumerateFrames then
+        local f = EnumerateFrames()
+        while f do
+            if f.GetName and f:GetName() == "CellClickCastingTips" and Silence(f) then found = found + 1 end
+            f = EnumerateFrames(f)
+        end
+    end
+    if found > 0 then
+        print("|cff55ff55Click-casting tips:|r hid " .. found .. " box(es) from the old Click-Casting Tips snippet. Turn off its Autorun in Cell's Code Snippets.")
+    end
+end
+HideOldTips(true)
+
 local mouseKeyIDs = {
-    ["Left"] = 1,
-    ["Right"] = 2,
-    ["Middle"] = 3,
-    ["Button4"] = 4,
-    ["Button5"] = 5,
-    ["Button6"] = 6,
-    ["Button7"] = 7,
-    ["Button8"] = 8,
-    ["Button9"] = 9,
-    ["Button10"] = 10,
-    ["Button11"] = 11,
-    ["Button12"] = 12,
-    ["Button13"] = 13,
-    ["Button14"] = 14,
-    ["Button15"] = 15,
-    ["Button16"] = 16,
-    ["Button17"] = 17,
-    ["Button18"] = 18,
-    ["Button19"] = 19,
-    ["Button20"] = 20,
-    ["Button21"] = 21,
-    ["Button22"] = 22,
-    ["Button23"] = 23,
-    ["Button24"] = 24,
-    ["Button25"] = 25,
-    ["Button26"] = 26,
-    ["Button27"] = 27,
-    ["Button28"] = 28,
-    ["Button29"] = 29,
-    ["Button30"] = 30,
-    ["Button31"] = 31,
+    ["Left"] = 1, ["Right"] = 2, ["Middle"] = 3,
+    ["Button4"] = 4, ["Button5"] = 5, ["Button6"] = 6, ["Button7"] = 7, ["Button8"] = 8,
+    ["Button9"] = 9, ["Button10"] = 10, ["Button11"] = 11, ["Button12"] = 12, ["Button13"] = 13,
+    ["Button14"] = 14, ["Button15"] = 15, ["Button16"] = 16, ["Button17"] = 17, ["Button18"] = 18,
+    ["Button19"] = 19, ["Button20"] = 20, ["Button21"] = 21, ["Button22"] = 22, ["Button23"] = 23,
+    ["Button24"] = 24, ["Button25"] = 25, ["Button26"] = 26, ["Button27"] = 27, ["Button28"] = 28,
+    ["Button29"] = 29, ["Button30"] = 30, ["Button31"] = 31,
 }
+local keyOrder = { ["ScrollUp"] = 40, ["ScrollDown"] = 41 }
+
+-------------------------------------------------
+-- helpers
+-------------------------------------------------
+local function Hex(r, g, b)
+    return format("|cff%02x%02x%02x", floor(r * 255 + 0.5), floor(g * 255 + 0.5), floor(b * 255 + 0.5))
+end
+
+local function Num(n)
+    if not SHORT_NUMBERS then return tostring(n) end
+    if n >= 1000000 then return format("%.1fM", n / 1000000) end
+    if n >= 10000 then return format("%.1fk", n / 1000) end
+    return tostring(n)
+end
+
+local function TimeText(seconds)
+    if seconds >= 3600 then return format("%dh", floor(seconds / 3600 + 0.5)) end
+    if seconds >= 60 then return format("%dm", floor(seconds / 60 + 0.5)) end
+    if seconds >= 10 then return format("%ds", floor(seconds + 0.5)) end
+    return format("%.1fs", seconds)
+end
+
+local function Icon(texture)
+    return " |T" .. (texture or "Interface\\Icons\\INV_Misc_QuestionMark") .. ":0|t"
+end
 
 local function GetBindingDisplay(modifier, key)
     modifier = modifier:gsub("%-", "|cff777777+|r")
@@ -62,14 +199,14 @@ local function GetBindingDisplay(modifier, key)
     modifier = modifier:gsub("ctrl", "Ctrl")
     modifier = modifier:gsub("shift", "Shift")
     modifier = modifier:gsub("meta", "Command")
-    
+
     if strfind(key, "^NUM") then
-        key = _G["KEY_"..key]
+        key = _G["KEY_" .. key] or key
     elseif strlen(key) ~= 1 then
-        key = L[key]
+        key = L[key] or key
     end
-    
-    return modifier..key
+
+    return modifier .. key
 end
 
 local function DecodeKeyboard(fullKey)
@@ -86,11 +223,11 @@ end
 
 local function DecodeDB(t)
     local modifier, bindKey, bindType, bindAction
-    
+
     if t[1] ~= "notBound" then
         local dash, key
         modifier, dash, key = strmatch(t[1], "^(.*)type(-*)(.+)$")
-        
+
         if dash == "-" then
             if key == "SCROLLUP" then
                 bindKey = "ScrollUp"
@@ -105,7 +242,7 @@ local function DecodeDB(t)
     else
         modifier, bindKey = "", "notBound"
     end
-    
+
     if not t[3] then
         bindType = "general"
         bindAction = t[2]
@@ -113,85 +250,468 @@ local function DecodeDB(t)
         bindType = t[2]
         bindAction = t[3]
     end
-    
-    return modifier, bindKey, bindType, bindAction
+
+    return modifier or "", bindKey, bindType, bindAction
 end
 
-local function ShowTips()
-    tooltip.isShown = true
-    tooltip:SetOwner(CellMainFrame, "ANCHOR_NONE")
-    
-    -- ancré juste au-dessus du GameTooltip (celui géré par ElvUI)
-    tooltip:SetPoint("BOTTOMLEFT", GameTooltip, "TOPLEFT", 0, 5)
-    P.Reborder(tooltip)
-    
-    local clickCastingTable = Cell.vars.clickCastings["useCommon"] and Cell.vars.clickCastings["common"] or Cell.vars.clickCastings[Cell.vars.playerSpecID]
-    for i, t in pairs(clickCastingTable) do
-        local modifier, bindKey, bindType, bindAction = DecodeDB(t)
-        
-        local show
-        if showOnlyCurrentModifiers then
-            if IsModifierKeyDown() then
-                if IsShiftKeyDown() then
-                    show = modifier:find("shift")
-                end
-                if IsControlKeyDown() then
-                    show = show or modifier:find("ctrl")
-                end
-                if IsAltKeyDown() then
-                    show = show or modifier:find("alt")
-                end
-                -- IsMetaKeyDown() retiré : inexistant sur le client 3.3.5a
-            else
-                show = modifier == ""
-            end
-        else
-            show = true
-        end
-        
-        if show and bindType == "spell" then
-            local bindActionDisplay, icon
-            bindAction, icon = F.GetSpellInfo(bindAction)
-            if bindAction then
-                bindActionDisplay = bindAction.." |T"..icon..":0|t"
-            else
-                bindActionDisplay = "|cFFFF3030"..L["Invalid"]
-            end
-            tooltip:AddDoubleLine(GetBindingDisplay(modifier, bindKey), "|cFFFFFFFF"..bindActionDisplay)
-        elseif show and bindType == "macro" then
-            local bindActionDisplay
-            local macroIndex = GetMacroIndexByName(bindAction)
-            if macroIndex and macroIndex > 0 then
-                local name, icon = GetMacroInfo(macroIndex)
-                bindActionDisplay = name.." |T"..icon..":0|t"
-            else
-                bindActionDisplay = "|cFFFF3030"..L["Invalid"]
-            end
-            tooltip:AddDoubleLine(GetBindingDisplay(modifier, bindKey), "|cFFFFFFFF"..bindActionDisplay)
-        end
-        
+-- the binding a click would use with the keys held right now
+local function MatchesHeldKeys(modifier)
+    if not showOnlyCurrentModifiers then return true end
+    return (strfind(modifier, "alt") ~= nil) == (IsAltKeyDown() and true or false)
+        and (strfind(modifier, "ctrl") ~= nil) == (IsControlKeyDown() and true or false)
+        and (strfind(modifier, "shift") ~= nil) == (IsShiftKeyDown() and true or false)
+end
+
+-------------------------------------------------
+-- spellbook: name (+ rank) -> spell id, for cost, cooldown and range
+-------------------------------------------------
+local bestId, bestRank, rankId = {}, {}, {}
+local bookDirty = true
+
+local function ScanSpellbook()
+    wipe(bestId)
+    wipe(bestRank)
+    wipe(rankId)
+
+    local total = 0
+    for tab = 1, GetNumSpellTabs() do
+        local _, _, _, numSpells = GetSpellTabInfo(tab)
+        total = total + (numSpells or 0)
     end
-    
-    tooltip:Show()
+
+    for i = 1, total do
+        local name, subText = GetSpellName(i, BOOKTYPE_SPELL)
+        local link = name and GetSpellLink(i, BOOKTYPE_SPELL)
+        local id = link and tonumber(strmatch(link, "spell:(%d+)"))
+        if id then
+            local rank = subText and tonumber(strmatch(subText, "(%d+)")) or 0
+            if not bestRank[name] or rank >= bestRank[name] then
+                bestRank[name] = rank
+                bestId[name] = id
+            end
+            if rank > 0 then rankId[name .. "#" .. rank] = id end
+        end
+    end
+
+    bookDirty = false
+end
+
+local function CooldownLeft(start, duration)
+    if start and start > 0 and duration and duration > (IGNORE_GCD and 1.5 or 0) then
+        local left = start + duration - GetTime()
+        if left > 0 then return left end
+    end
+    return 0
+end
+
+-------------------------------------------------
+-- right side of a binding line
+-------------------------------------------------
+local function SpellText(bindAction, unit)
+    local name, icon, rank = F.GetSpellInfo(bindAction)
+    if not name then return "|cFFFF3030" .. L["Invalid"] end
+    if bookDirty then ScanSpellbook() end
+
+    local label = name
+    if rank then label = label .. " |cff999999" .. F.GetRankSuffix(rank) .. "|r" end
+
+    -- a ranked binding casts that rank, otherwise the highest one you know
+    local exactId = rank and rankId[name .. "#" .. rank] or (not rank and bestId[name])
+    local id = exactId or bestId[name]
+    if not id then
+        return "|cff888888" .. label .. Icon(icon) -- not in your spellbook
+    end
+
+    local _, _, _, cost, _, powerType, castTime = GetSpellInfo(id)
+    local cdLeft = CooldownLeft(GetSpellCooldown(id))
+
+    local color = "|cFFFFFFFF"
+    if COLOR_SPELLS then
+        if cdLeft > 0 then
+            color = "|cff999999"
+        elseif exactId and cost and cost > 0 and powerType and UnitPower("player", powerType) < cost then
+            color = "|cff4d8cff"
+        elseif unit and UnitExists(unit) and IsSpellInRange(name, unit) == 0 then
+            color = "|cffff4040"
+        end
+    end
+
+    local extra = ""
+    if SHOW_COST and exactId and cost and cost > 0 then
+        extra = extra .. " |cff6fa8ff" .. Num(cost) .. "|r"
+    end
+    if SHOW_CAST_TIME and castTime then
+        extra = extra .. " |cffaaaaaa" .. (castTime > 0 and format("%.1fs", castTime / 1000) or "instant") .. "|r"
+    end
+    if SHOW_COOLDOWN and cdLeft > 0 then
+        extra = extra .. " |cffff8040" .. TimeText(cdLeft) .. "|r"
+    end
+
+    return color .. label .. "|r" .. extra .. Icon(icon)
+end
+
+local function MacroText(bindAction)
+    local macroIndex = GetMacroIndexByName and GetMacroIndexByName(bindAction)
+    if macroIndex and macroIndex > 0 then
+        local name, icon = GetMacroInfo(macroIndex)
+        return "|cFFFFFFFF" .. (name or bindAction) .. Icon(icon)
+    end
+    return "|cFFFF3030" .. L["Invalid"]
+end
+
+local function ItemText(slot)
+    slot = tonumber(slot)
+    local link = slot and GetInventoryItemLink("player", slot)
+    if not link then return "|cFFFF3030" .. L["Invalid"] end
+    local name = GetItemInfo(link) or strmatch(link, "%[(.-)%]") or link
+    local text = "|cFFFFFFFF" .. name .. "|r"
+    local cdLeft = CooldownLeft(GetInventoryItemCooldown("player", slot))
+    if cdLeft > 0 then
+        text = "|cff999999" .. name .. "|r"
+        if SHOW_COOLDOWN then text = text .. " |cffff8040" .. TimeText(cdLeft) .. "|r" end
+    end
+    return text .. Icon(GetInventoryItemTexture("player", slot))
+end
+
+local function CustomText(macroText)
+    local first = strmatch(macroText or "", "^[^\n]*") or ""
+    if strlen(first) > 32 then
+        local cut = 32
+        -- do not cut a letter with accents in half
+        while cut > 1 and strbyte(first, cut + 1) and strbyte(first, cut + 1) >= 128 and strbyte(first, cut + 1) < 192 do
+            cut = cut - 1
+        end
+        first = strsub(first, 1, cut) .. "..."
+    end
+    return "|cFFFFFFFF" .. L["Custom"] .. ": |cffaaaaaa" .. first
+end
+
+-------------------------------------------------
+-- unit part
+-------------------------------------------------
+local roleNames = { TANK = TANK, HEALER = HEALER, DAMAGER = DAMAGER }
+local rows = {}
+
+local function RaidIndex(unit)
+    for i = 1, GetNumRaidMembers() do
+        if UnitIsUnit("raid" .. i, unit) then return i end
+    end
+end
+
+local function AddAuras(unit, filter, mine)
+    local shown = 0
+    for i = 1, 40 do
+        local name, _, icon, count, debuffType, duration, expires, caster = UnitAura(unit, i, filter)
+        if not name then break end
+        if not mine or caster == "player" or caster == "pet" or caster == "vehicle" then
+            local left = name
+            if count and count > 1 then left = left .. " (" .. count .. ")" end
+
+            local color
+            if mine then
+                color = "|cff66ff66"
+            else
+                local c = DebuffTypeColor[debuffType or "none"] or DebuffTypeColor["none"]
+                color = Hex(c.r, c.g, c.b)
+                if debuffType and I and I.CanDispel and I.CanDispel(debuffType) then left = left .. " *" end
+            end
+
+            local right = ""
+            if duration and duration > 0 and expires then
+                local remaining = expires - GetTime()
+                if remaining > 0.05 then right = TimeText(remaining) end
+            end
+
+            tooltip:AddDoubleLine("|T" .. icon .. ":0|t " .. color .. left, "|cffcccccc" .. right)
+            shown = shown + 1
+            if shown >= MAX_AURAS then break end
+        end
+    end
+    return shown
+end
+
+local function AddUnitInfo(unit)
+    if not unit or not UnitExists(unit) then return false end
+    local added = false
+
+    if SHOW_UNIT then
+        local name = UnitName(unit) or UNKNOWNOBJECT
+        local className, class = UnitClass(unit)
+        local c = class and RAID_CLASS_COLORS[class]
+        local nameText = c and (Hex(c.r, c.g, c.b) .. name .. "|r") or name
+
+        local group = ""
+        local raidIndex = GetNumRaidMembers() > 0 and RaidIndex(unit)
+        if SHOW_GROUP and raidIndex then
+            local _, _, subgroup = GetRaidRosterInfo(raidIndex)
+            if subgroup then group = GROUP .. " " .. subgroup end
+        end
+        tooltip:AddDoubleLine(nameText, "|cffaaaaaa" .. group)
+
+        local level = UnitLevel(unit)
+        local info = LEVEL .. " " .. ((level and level > 0) and level or "??")
+        local spec = LGT and LGT:GetUnitTalentSpec(unit)
+        if type(spec) == "string" then info = info .. " " .. spec end
+        if className then info = info .. " " .. className end
+
+        local role = F.UnitGroupRolesAssigned(unit)
+        tooltip:AddDoubleLine("|cffdddddd" .. info, "|cffaaaaaa" .. (roleNames[role] or ""))
+
+        if SHOW_ZONE and raidIndex then
+            local zone = select(7, GetRaidRosterInfo(raidIndex))
+            if zone and zone ~= GetRealZoneText() then
+                tooltip:AddLine("|cffffb040" .. zone)
+            end
+        end
+        added = true
+    end
+
+    if SHOW_HEALTH then
+        local left
+        if not UnitIsConnected(unit) then
+            left = "|cff999999" .. PLAYER_OFFLINE
+        elseif UnitIsDeadOrGhost(unit) then
+            left = "|cffff4040" .. DEAD
+        else
+            local hp, maxHp = UnitHealth(unit), UnitHealthMax(unit)
+            local pct = maxHp > 0 and floor(hp / maxHp * 100 + 0.5) or 0
+            local r = pct < 50 and 1 or (100 - pct) / 50
+            local g = pct > 50 and 1 or pct / 50
+            left = "|cffdddddd" .. HEALTH .. " " .. Hex(r, g, 0) .. Num(hp) .. " / " .. Num(maxHp) .. " (" .. pct .. "%)"
+        end
+
+        local right = ""
+        if UnitIsAFK(unit) then right = "|cffffcc00" .. AFK end
+        if SHOW_INCOMING and HealComm and right == "" and UnitIsConnected(unit) and not UnitIsDeadOrGhost(unit) then
+            local guid = UnitGUID(unit)
+            if guid then
+                local modifier = HealComm:GetHealModifier(guid) or 1
+                local casted = HealComm:GetHealAmount(guid, HealComm.CASTED_HEALS) or 0
+                local hot = HealComm:GetHealAmount(guid, bit.bor(HealComm.HOT_HEALS, HealComm.BOMB_HEALS), GetTime() + 3) or 0
+                local incoming = floor((casted + hot) * modifier + 0.5)
+                if incoming > 0 then right = "|cff40ff40+" .. Num(incoming) end
+            end
+        end
+        tooltip:AddDoubleLine(left, right)
+        added = true
+    end
+
+    if (SHOW_POWER or SHOW_THREAT) and UnitIsConnected(unit) then
+        local left = ""
+        if SHOW_POWER then
+            local _, token = UnitPowerType(unit)
+            local maxPower = UnitPowerMax(unit)
+            if token and maxPower and maxPower > 0 then
+                local c = PowerBarColor[token] or PowerBarColor["MANA"]
+                local power = UnitPower(unit)
+                -- plain blue mana is hard to read on a dark tooltip
+                local r, g, b = c.r, c.g, c.b
+                if token == "MANA" then r, g, b = 0.3, 0.55, 1 end
+                left = "|cffdddddd" .. (_G[token] or token) .. " " .. Hex(r, g, b) .. Num(power) .. " / " .. Num(maxPower) ..
+                    " (" .. floor(power / maxPower * 100 + 0.5) .. "%)"
+            end
+        end
+
+        local right = ""
+        if SHOW_THREAT then
+            local status = UnitThreatSituation(unit)
+            if status and status > 0 then
+                local r, g, b = GetThreatStatusColor(status)
+                right = Hex(r, g, b) .. (status >= 2 and "Aggro" or "High threat")
+            end
+        end
+
+        if left ~= "" or right ~= "" then
+            tooltip:AddDoubleLine(left, right)
+            added = true
+        end
+    end
+
+    if SHOW_MY_BUFFS and AddAuras(unit, "HELPFUL", true) > 0 then added = true end
+    if SHOW_DEBUFFS and AddAuras(unit, "HARMFUL", false) > 0 then added = true end
+
+    return added
+end
+
+-------------------------------------------------
+-- click-casting part
+-------------------------------------------------
+local function AddBindings(unit, spacer)
+    local cc = Cell.vars.clickCastings
+    local clickCastingTable = cc and (cc["useCommon"] and cc["common"] or cc[Cell.vars.playerSpecID]) or {}
+
+    wipe(rows)
+    for i, t in ipairs(clickCastingTable) do
+        local modifier, bindKey, bindType, bindAction = DecodeDB(t)
+        if bindKey and bindKey ~= "notBound" and MatchesHeldKeys(modifier) then
+            local right
+            if bindType == "spell" then
+                right = SpellText(bindAction, unit)
+            elseif bindType == "macro" then
+                right = MacroText(bindAction)
+            elseif bindType == "item" then
+                right = ItemText(bindAction)
+            elseif bindType == "custom" then
+                right = CustomText(bindAction)
+            elseif SHOW_OTHER_ACTIONS and bindType == "general" and bindAction then
+                right = "|cffdddddd" .. (L[bindAction] or bindAction)
+            end
+
+            if right then
+                tinsert(rows, {
+                    order = mouseKeyIDs[bindKey] or keyOrder[bindKey] or 50,
+                    index = i,
+                    left = GetBindingDisplay(modifier, bindKey),
+                    right = right,
+                })
+            end
+        end
+    end
+
+    tsort(rows, function(a, b)
+        if a.order ~= b.order then return a.order < b.order end
+        return a.index < b.index
+    end)
+
+    if #rows > 0 and spacer then tooltip:AddLine(" ") end
+    for _, row in ipairs(rows) do
+        tooltip:AddDoubleLine(row.left, row.right)
+    end
+    return #rows > 0
+end
+
+-------------------------------------------------
+-- show / refresh / hide
+-------------------------------------------------
+local hovered
+local spot -- where the game tooltip sits, learned out of combat and reused in combat
+
+local function HoveredUnit()
+    if not hovered then return end
+    return hovered.states and hovered.states.displayedUnit or hovered:GetAttribute("unit")
+end
+
+local function CopyPoints(frame)
+    local n = frame:GetNumPoints()
+    if not n or n == 0 then return end
+    local points = {}
+    for i = 1, n do points[i] = { frame:GetPoint(i) } end
+    return points
+end
+
+-- is the game tooltip showing the Cell frame under the mouse?
+local function GameTooltipIsForHover(unit)
+    if not hovered or not GameTooltip:IsShown() then return false end
+    if GameTooltip:GetOwner() == hovered then return true end
+    local _, tipUnit = GameTooltip:GetUnit()
+    return (tipUnit and unit and UnitExists(tipUnit) and UnitIsUnit(tipUnit, unit)) and true or false
+end
+
+-- take the game tooltip's place and hide it
+local function TakeOverGameTooltip(unit)
+    if not REPLACE_GAME_TOOLTIP or not GameTooltipIsForHover(unit) then return end
+    -- learn its spot out of combat (your UI may move it to its default spot in combat)
+    if not InCombatLockdown() and GameTooltip:GetAnchorType() == "ANCHOR_NONE" then
+        spot = CopyPoints(GameTooltip) or spot
+    end
+    GameTooltip:Hide()
+end
+
+local function Render()
+    if not hovered then return end
+    local unit = HoveredUnit()
+    TakeOverGameTooltip(unit)
+
+    if HIDE_IN_COMBAT and InCombatLockdown() then
+        tooltip:Hide()
+        return
+    end
+
+    tooltip:SetOwner(hovered, "ANCHOR_NONE")
+    tooltip:ClearLines()
+    tooltip:ClearAllPoints()
+    if REPLACE_GAME_TOOLTIP then
+        if spot then
+            for _, p in ipairs(spot) do tooltip:SetPoint(unpack(p)) end
+        else
+            -- never seen the game tooltip yet: ask the game (and your UI) where tooltips go
+            GameTooltip_SetDefaultAnchor(tooltip, hovered)
+            if not InCombatLockdown() and tooltip:GetAnchorType() == "ANCHOR_NONE" then spot = CopyPoints(tooltip) end
+        end
+    else
+        tooltip:SetPoint(point, relativeTo, relativePoint, offsetX, offsetY)
+    end
+
+    local hasUnit = AddUnitInfo(unit)
+    local hasBindings = SHOW_SPELLS and AddBindings(unit, hasUnit)
+
+    if hasUnit or hasBindings then
+        tooltip:Show()
+        UpdateBorder()
+    else
+        tooltip:Hide()
+    end
+end
+
+local driver = CreateFrame("Frame")
+driver:Hide()
+local sinceRender = 0
+driver:SetScript("OnUpdate", function(self, elapsed)
+    sinceRender = sinceRender + elapsed
+    if sinceRender < REFRESH then return end
+    sinceRender = 0
+    Render()
+end)
+
+local scannedAfterLogin = false
+local function ShowTips(button)
+    HideOldTips(not scannedAfterLogin)
+    scannedAfterLogin = true
+    hovered = button
+    sinceRender = 0
+    Render()
+    driver:Show()
 end
 
 local function HideTips()
-    tooltip.isShown = false
+    hovered = nil
+    driver:Hide()
     tooltip:Hide()
 end
 
-if showOnlyCurrentModifiers then
-    tooltip:RegisterEvent("MODIFIER_STATE_CHANGED")
-    tooltip:SetScript("OnEvent", function()
-            if tooltip.isShown then
-                HideTips()
-                ShowTips()
-            end
+driver:RegisterEvent("MODIFIER_STATE_CHANGED")
+driver:RegisterEvent("SPELLS_CHANGED")
+driver:RegisterEvent("LEARNED_SPELL_IN_TAB")
+driver:RegisterEvent("PLAYER_LOGIN")
+driver:SetScript("OnEvent", function(self, event)
+    if event == "MODIFIER_STATE_CHANGED" then
+        if hovered then
+            sinceRender = 0
+            Render()
+        end
+    elseif event == "PLAYER_LOGIN" then
+        HideOldTips(true)
+        scannedAfterLogin = true
+    else
+        bookDirty = true
+    end
+end)
+
+-- if something shows the game tooltip again while you hover (inspect updates), hide it again
+if REPLACE_GAME_TOOLTIP then
+    GameTooltip:HookScript("OnShow", function()
+        if hovered then TakeOverGameTooltip(HoveredUnit()) end
+    end)
+
+    -- first guess of the spot from any tooltip shown out of combat (bags, action bars...)
+    hooksecurefunc("GameTooltip_SetDefaultAnchor", function(tt)
+        if not spot and tt == GameTooltip and not InCombatLockdown() and tt:GetAnchorType() == "ANCHOR_NONE" then
+            spot = CopyPoints(tt)
+        end
     end)
 end
 
 F.IterateAllUnitButtons(function(b)
-        b:HookScript("OnEnter", ShowTips)
-        b:HookScript("OnLeave", HideTips)
+    b:HookScript("OnEnter", ShowTips)
+    b:HookScript("OnLeave", HideTips)
 end)
-
